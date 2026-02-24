@@ -54,6 +54,7 @@ echo ""
     --max-sequences $MAX_SEQUENCES \
     --epochs $EPOCHS \
     --voxel-size $VOXEL_SIZE \
+    --enable-rerun-viz \
     2>&1 | tee test_results/ddp_training_final.log
 
 echo ""

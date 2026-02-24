@@ -104,8 +104,9 @@ def parse_args():
     parser.add_argument('--resume', type=str, default='', help='恢复训练的检查点路径')
     parser.add_argument('--seed', type=int, default=42, help='随机种子')
 
-    # Rerun可视化参数
-    parser.add_argument('--enable-rerun-viz', action='store_true', help='启用Rerun可视化')
+    # Rerun可视化参数（默认开启）
+    parser.add_argument('--enable-rerun-viz', action='store_true', default=True, help='启用Rerun可视化（默认开启）')
+    parser.add_argument('--disable-rerun-viz', action='store_true', help='禁用Rerun可视化')
     parser.add_argument('--rerun-viz-freq', type=int, default=1, help='可视化频率（每N个epoch记录一次）')
 
     return parser.parse_args()
@@ -453,6 +454,10 @@ def validate(model, dataloader, args):
 def main():
     """主函数"""
     args = parse_args()
+
+    # 处理可视化参数：如果指定了--disable-rerun-viz，则关闭可视化
+    if args.disable_rerun_viz:
+        args.enable_rerun_viz = False
 
     # 设置随机种子
     torch.manual_seed(args.seed + get_rank())
