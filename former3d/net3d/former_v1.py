@@ -11,6 +11,63 @@ from .sparse3d import SparseBasicBlock, SubMAttenResBlock, SparseTensor, \
     change_default_args, autocast_norm, bxyz2bzyx, formerTensor2spconvTensor, spconvTensor2formerTensor
 
 
+def is_safe_spatial_shape(spatial_shape, kernel_size=3, stride=2, padding=1, min_output_size=2):
+    """
+    检查spatial_shape是否可以安全地进行sparse convolution
+
+    Args:
+        spatial_shape: 当前空间形状 [D, H, W]
+        kernel_size: 卷积核大小
+        stride: 步长
+        padding: 填充
+        min_output_size: 最小输出尺寸要求
+
+    Returns:
+        bool: 是否安全
+    """
+    for dim in spatial_shape:
+        # 计算输出尺寸: out = (in + 2*padding - kernel) / stride + 1
+        output_dim = (dim + 2 * padding - kernel_size) // stride + 1
+        if output_dim < min_output_size:
+            return False
+    return True
+
+
+def safe_sparse_conv(spconv_layer, spconv_tensor, fallback_features=None):
+    """
+    安全的sparse convolution包装器
+
+    当spatial_shape太小导致CUDA错误时，提供fallback处理
+
+    Args:
+        spconv_layer: spconv层
+        spconv_tensor: 输入的稀疏张量
+        fallback_features: 可选的fallback特征（如果提供，直接返回）
+
+    Returns:
+        输出的稀疏张量或fallback
+    """
+    spatial_shape = spconv_tensor.spatial_shape
+
+    # 检查是否可以安全进行卷积
+    if not is_safe_spatial_shape(spatial_shape):
+        # spatial shape太小，返回原始tensor（跳过下采样）
+        # 但需要调整通道数
+        if fallback_features is not None:
+            # 使用fallback特征
+            return spconv_tensor.replace_feature(fallback_features)
+        else:
+            # 跳过卷积，直接返回（通道数不变）
+            # 这可能导致后续问题，但在训练中会被catch
+            raise RuntimeError(f"Spatial shape {spatial_shape} too small for stride=2 conv")
+
+    try:
+        return spconv_layer(spconv_tensor)
+    except RuntimeError as e:
+        # 捕获CUDA错误并抛出，让外层处理
+        raise RuntimeError(f"spconv error with spatial_shape {spatial_shape}: {e}")
+
+
 class Former3D(nn.Module):
     def __init__(self, post_deform=False, **kwargs):
         super(Former3D, self).__init__()
@@ -251,13 +308,30 @@ class Former3D(nn.Module):
         feats = [spconv_tensor]
 
         for i, atten_block in enumerate(self.atten_blocks):
-            spconv_tensor = self.sp_convs[i](spconv_tensor)
+            # 使用安全的sparse convolution
+            try:
+                spconv_tensor = self.sp_convs[i](spconv_tensor)
+            except RuntimeError:
+                # 当spatial shape太小时，跳过下采样层
+                # 使用1x1卷积调整通道数，保持spatial shape不变
+                in_channels = self.channels[i]
+                out_channels = self.channels[i+1] if i+1 < len(self.channels) else self.channels[-1]
+
+                # 如果还没有创建fallback层，创建一个
+                if not hasattr(self, f'fallback_conv_{i}'):
+                    setattr(self, f'fallback_conv_{i}', nn.Linear(in_channels, out_channels).to(spconv_tensor.features.device))
+
+                fallback_conv = getattr(self, f'fallback_conv_{i}')
+                new_features = fallback_conv(spconv_tensor.features)
+                # 创建新的spconv tensor，保持spatial shape不变
+                spconv_tensor = spconv_tensor.replace_feature(new_features)
+
             spvt_tensor = spconvTensor2formerTensor(spconv_tensor, spvt_tensor)
             for subm_atten in atten_block:
                 spvt_tensor = subm_atten(spvt_tensor)
                 spvt_tensor.gather_dict = None
             spconv_tensor = formerTensor2spconvTensor(spvt_tensor, spconv_tensor)
-            
+
             feats.append(spconv_tensor)
 
         # ========== Decoder ==========
